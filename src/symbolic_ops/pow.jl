@@ -1,8 +1,13 @@
 @noinline function throw_matmatpow(x, y)
-    throw(ArgumentError(LazyString(
-        "Cannot raise matrix to matrix power -",
-        " tried to raise array of shape ", x,
-        " to array of shape ", y, ".")))
+    throw(
+        ArgumentError(
+            LazyString(
+                "Cannot raise matrix to matrix power -",
+                " tried to raise array of shape ", x,
+                " to array of shape ", y, "."
+            )
+        )
+    )
 end
 
 @noinline function throw_nonmatbase(x)
@@ -50,12 +55,74 @@ function promote_shape(::typeof(^), sh1::ShapeT, sh2::ShapeT)
     end
 end
 
+_fits_in(::Type{BigInt}, ::Integer) = true
+_fits_in(::Type{T}, x::Integer) where {T <: Integer} = typemin(T) <= x <= typemax(T)
+_fits_in(::Type{Rational{T}}, x::Rational) where {T} = _fits_in(T, numerator(x)) && _fits_in(T, denominator(x))
+_fits_in(::Type{Complex{T}}, x::Complex) where {T} = _fits_in(T, real(x)) && _fits_in(T, imag(x))
+
+_int_pow_fits(c::Int, b::Integer) = (nb = 8 * sizeof(c) - 2; b <= nb && b * ndigits(c; base = 2) <= nb)
+_int_pow_fits(c, b) = false
+
+const ExactPowerBase = Union{Integer, Rational, Complex{<:Union{Integer, Rational}}}
+
+_is_fractional_rational(b) = b isa Rational && denominator(b) > 1
+_keep_exact_power(a, b) = a isa ExactPowerBase && _is_fractional_rational(b) &&
+    isfinite(a) && !iszero(a) && (!(a isa Real) || a >= 0)
+
+function _fold_rational_power(a::Number, b::Rational)
+    if isinteger(b) && a isa ExactPowerBase && isfinite(a)
+        n = numerator(b)
+        n >= 0 && return _exact_coeff_pow(a, n)
+        if !iszero(a)
+            wide = _widen_coeff(a)
+            result = (one(wide) // wide)^(-big(n))
+            unit = a isa Bool ? 1 : one(a)
+            R = typeof(unit // unit)
+            return _fits_in(R, result) ? convert(R, result) : result
+        end
+    end
+    return a^b
+end
+
+function _constant_rational_power(::Type{T}, a::Number, b::Rational) where {T}
+    if _keep_exact_power(a, b)
+        return Term{T}(^, ArgsT{T}((a, b)); type = promote_symtype(^, typeof(a), typeof(b)))
+    end
+    return Const{T}(_fold_rational_power(a, b))
+end
+
+# `Int` powers wrap and `Rational{Int}` powers throw on overflow, so an exact coefficient whose
+# power may not fit its type is raised in `BigInt` arithmetic. The result has the type
+# `coeff ^ b` would have when it fits.
+function _exact_coeff_pow(coeff::ExactPowerBase, b::Integer)
+    fits = coeff isa Real && (isone(coeff) || coeff == -1) || _int_pow_fits(coeff, b) ||
+        coeff isa Rational && _int_pow_fits(numerator(coeff), b) && _int_pow_fits(denominator(coeff), b)
+    fits && return coeff^b
+    R = typeof(one(coeff)^b)
+    r = _widen_coeff(coeff)^b
+    return _fits_in(R, r) ? convert(R, r) : r
+end
+_exact_coeff_pow(coeff, b) = coeff^b
+
+function _has_complex_mul_factor(dict::ACDict)
+    for i in 1:length(dict)
+        (symtype(dict.keys[i]) <: Complex || dict.vals[i] isa Complex) && return true
+    end
+    return false
+end
+
 function ^(a::BasicSymbolic{T}, b::Union{AbstractArray{<:Number}, Number, BasicSymbolic{T}}) where {T <: Union{SymReal, SafeReal}}
     if !_numeric_or_arrnumeric_symtype(a) || !_numeric_or_arrnumeric_symtype(b)
         throw(MethodError(^, (a, b)))
     end
-    isconst(a) && return Const{T}(^(unwrap_const(a), b))
     b = unwrap_const(unwrap(b))
+    if isconst(a)
+        value = unwrap_const(a)
+        if value isa Number && b isa Rational
+            return _constant_rational_power(T, value, b)
+        end
+        return Const{T}(value^b)
+    end
     sha = shape(a)
     shb = shape(b)
     newshape = promote_shape(^, sha, shb)
@@ -72,7 +139,7 @@ function ^(a::BasicSymbolic{T}, b::Union{AbstractArray{<:Number}, Number, BasicS
                 if _isone(coeff)
                     return Term{T}(^, ArgsT{T}((rest, Const{T}(b))); type, shape = newshape)
                 end
-                return ((coeff ^ b)::BasicSymbolic{T} * (rest ^ b)::BasicSymbolic{T})
+                return ((coeff^b)::BasicSymbolic{T} * (rest^b)::BasicSymbolic{T})
             end
             _ => return Term{T}(^, ArgsT{T}((a, Const{T}(b))); type, shape = newshape)
         end
@@ -84,43 +151,67 @@ function ^(a::BasicSymbolic{T}, b::Union{AbstractArray{<:Number}, Number, BasicS
         isone(b) && return Const{T}(a)
     end
     if b isa Real && b < 0
-        return Div{T}(1, a ^ (-b), false; type)::BasicSymbolic{T}
+        return Div{T}(1, a^(-b), false; type)::BasicSymbolic{T}
     end
-    if b isa Number
+    if b isa Real
         @match a begin
-            BSImpl.Term(; f, args) && if f === (^) && isconst(args[2]) && symtype(args[2]) <: Number end => begin
+            BSImpl.Term(; f, args) && if f === (^) && isconst(args[2]) && symtype(args[2]) <: Number && safe_isinteger(b) end => begin
                 base, exp = args
                 exp = unwrap_const(exp)
-                return Const{T}(base ^ (exp * b))
+                return Const{T}(base^(exp * b))
             end
-            BSImpl.Term(; f, args) && if f === sqrt && (safe_isinteger(b) && Int(b) % 2 == 0 || b isa Rational && numerator(b)%2 == 0) end => begin
-                exp = safe_isinteger(b) ? (Int(b) // 2) : (b::Rational // 2)
-                return Const{T}(args[1] ^ exp)
+            BSImpl.Term(; f, args) && if f === sqrt && (safe_isinteger(b) && Int(b) % 2 == 0 || b isa Rational && numerator(b) % 2 == 0) end => begin
+                exp = safe_isinteger(b) ? (Int(b) // 2) : (b // 2)
+                radicand = unwrap_const(args[1])
+                if !isconst(args[1]) || radicand isa AbstractFloat || denominator(exp) == 1
+                    return Const{T}(radicand^(denominator(exp) == 1 ? Int(exp) : exp))
+                end
             end
-            BSImpl.Term(; f, args) && if f === cbrt && (safe_isinteger(b) && Int(b) % 3 == 0 || b isa Rational && numerator(b)%3 == 0) end => begin
-                exp = safe_isinteger(b) ? (Int(b) // 3) : (b::Rational // 3)
-                return Const{T}(args[1] ^ exp)
+            BSImpl.Term(; f, args) && if f === cbrt && (safe_isinteger(b) && Int(b) % 3 == 0 || b isa Rational && numerator(b) % 3 == 0) end => begin
+                exp = safe_isinteger(b) ? (Int(b) // 3) : (b // 3)
+                radicand = unwrap_const(args[1])
+                if !isconst(args[1]) || radicand isa AbstractFloat || denominator(exp) == 1
+                    return Const{T}(radicand^(denominator(exp) == 1 ? Int(exp) : exp))
+                end
             end
             _ => nothing
         end
     end
-    if b isa Number
+    if b isa Real
         @match a begin
-            BSImpl.AddMul(; coeff, dict, variant, shape, type) && if variant == AddMulVariant.MUL end => begin
-                if coeff isa Real && coeff < 0 && !safe_isinteger(b)
-                    coeff = (-coeff) ^ b
-                    newmul = BSImpl.AddMul{T}(-1, dict, variant; shape, type)
-                    # newpow = Term{T}(^, ArgsT{T}((newmul, b)); shape, type)
+            BSImpl.AddMul(; coeff, dict, variant, shape, type = atype) && if variant == AddMulVariant.MUL end => begin
+                # Full structural equality distinguishes the exponent types stored in the factors.
+                coeff_exp = b isa Rational && isinteger(b) ? numerator(b) : b
+                if coeff_exp isa Integer || safe_isinteger(b)
+                    coeff = _exact_coeff_pow(coeff, coeff_exp)
+                    dict = copy(dict)
+                    map!(Base.Fix1(*, b), dict.vals, dict.vals)
+                    return BSImpl.AddMul{T}(coeff, dict, variant; shape, type)
+                elseif atype <: Complex || _has_complex_mul_factor(dict)
+                    nothing
+                elseif _is_fractional_rational(b) && coeff isa Real && coeff > 0 && isfinite(coeff) && !_isone(coeff)
+                    scale = _constant_rational_power(T, coeff, b)
+                    length(dict) == 1 || return (scale * (Mul{T}(1, dict; shape, type = atype)^b)::BasicSymbolic{T})::BasicSymbolic{T}
+                    factor, n = only(dict)
+                    # Rebuilding `factor^n` first would overflow machine integers on evaluation.
+                    if _isreal(factor) && n isa Real && iszero(mod(n, 2)) &&
+                            !(iscall(factor) && operation(factor) === abs)
+                        factor = term(abs, factor; vartype = T)
+                    end
+                    # `n` is an abstract `Number`; the assertion keeps `^` type stable.
+                    return (scale * (factor^(n * b))::BasicSymbolic{T})::BasicSymbolic{T}
+                elseif coeff isa Real && coeff < 0
+                    coeff = (-coeff)^b
+                    newmul = BSImpl.AddMul{T}(-1, dict, variant; shape, type = atype)
                     if _isone(coeff)
-                        return Term{T}(^, ArgsT{T}((newmul, b)); shape, type)
+                        return Term{T}(^, ArgsT{T}((newmul, Const{T}(b))); shape, type)
                     else
                         return BSImpl.AddMul{T}(coeff, ACDict{T}(newmul => b), AddMulVariant.MUL; shape, type)
                     end
-                    # return mul_worker(T, (coeff, newpow))
                 else
-                    coeff = coeff ^ b
+                    coeff = _exact_coeff_pow(coeff, coeff_exp)
                     dict = copy(dict)
-                    map!(Base.Fix1(*, b), values(dict))
+                    map!(Base.Fix1(*, b), dict.vals, dict.vals)
                     return BSImpl.AddMul{T}(coeff, dict, variant; shape, type)
                 end
             end
@@ -132,7 +223,13 @@ end
 
 function ^(a::Union{Number, Matrix{<:Number}}, b::BasicSymbolic{T}) where {T}
     _numeric_or_arrnumeric_symtype(b) || throw(MethodError(^, (a, b)))
-    isconst(b) && return Const{T}(a ^ unwrap_const(b))
+    if isconst(b)
+        value = unwrap_const(b)
+        if a isa Number && value isa Rational
+            return _constant_rational_power(T, a, value)
+        end
+        return Const{T}(a^value)
+    end
     newshape = promote_shape(^, shape(a), shape(b))
     type = promote_symtype(^, symtype(a), symtype(b))
     if is_array_shape(newshape) && _isone(a)
@@ -142,11 +239,11 @@ function ^(a::Union{Number, Matrix{<:Number}}, b::BasicSymbolic{T}) where {T}
             return Const{T}(LinearAlgebra.I(length(newshape[1])))
         end
     end
-    Term{T}(^, ArgsT{T}((Const{T}(a), b)); type, shape = newshape)
+    return Term{T}(^, ArgsT{T}((Const{T}(a), b)); type, shape = newshape)
 end
 function ^(a::Matrix{BasicSymbolic{T}}, b::BasicSymbolic{T}) where {T <: Union{SafeReal, SymReal}}
-    Const{T}(a) ^ b
+    return Const{T}(a)^b
 end
 function ^(a::BasicSymbolic{T}, b::Matrix{BasicSymbolic{T}}) where {T <: Union{SafeReal, SymReal}}
-    a ^ Const{T}(b)
+    return a^Const{T}(b)
 end

@@ -74,7 +74,7 @@ and `ROArgsT` types, which are already in normalized form, always returns the in
 Used in constructor functions to ensure arguments are in their simplest form.
 """
 function unwrap_args(args)
-    if any(x -> unwrap(x) !== x, args)
+    return if any(x -> unwrap(x) !== x, args)
         map(unwrap, args)
     else
         args
@@ -98,11 +98,16 @@ Convert a dictionary into standardized `ACDict{T}` format for `AddMul`.
 """
 function parse_dict(::Type{T}, dict::AbstractDict) where {T}
     dict isa ACDict{T} && return dict
-    _dict = ACDict{T}()
+    ks = BasicSymbolic{T}[]
+    vs = Number[]
+    sizehint!(ks, length(dict))
+    sizehint!(vs, length(dict))
     for (k, v) in dict
-        _dict[k] = v
+        push!(ks, k)
+        push!(vs, v)
     end
-    return _dict::ACDict{T}
+    isempty(ks) && return ACDict{T}()
+    return VecDict{BasicSymbolic{T}, Number}(ks, vs)::ACDict{T}
 end
 
 """
@@ -125,7 +130,7 @@ Used to normalize dictionaries used in symbolic expressions where keys might be 
 symbolic values.
 """
 function unwrap_dict(dict)
-    if any(x -> unwrap(x) !== x, keys(dict))
+    return if any(x -> unwrap(x) !== x, keys(dict))
         typeof(dict)(unwrap(k) => v for (k, v) in dict)
     else
         dict
@@ -227,8 +232,10 @@ function _is_array_of_symbolics(O)
     # O is an array, not a symbolic array, and either has a non-symbolic eltype or contains elements that are
     # symbolic or arrays of symbolics
     return O isa AbstractArray && symbolic_type(O) == NotSymbolic() &&
-        (symbolic_type(eltype(O)) != NotSymbolic() && !(eltype(O) <: Union{Symbol, Expr}) ||
-        any(_is_tuple_or_array_of_symbolics, O))
+        (
+        symbolic_type(eltype(O)) != NotSymbolic() && !(eltype(O) <: Union{Symbol, Expr}) ||
+            any(_is_tuple_or_array_of_symbolics, O)
+    )
 end
 
 # workaround for https://github.com/JuliaSparse/SparseArrays.jl/issues/599
@@ -256,7 +263,26 @@ See [`SymbolicUtils.BSImpl.Const`](@ref) for more details.
 The first argument `sz` is the `size` of the represented array. `args...` is `prod(sz)`
 elements representing the elements of the array in column-major order.
 """
-array_literal(sz::NTuple{N, Int}, args...) where {N} = reshape(Base.vect(args...), sz)
+function array_literal(sz::NTuple{N, Int}, args::Vararg{Any, M}) where {N, M}
+    M > 31 && return reshape(Base.vect(args...), sz)
+    T = Base.promote_typeof(args...)
+    return __array_literal(sz, T, map(x -> convert(T, x), args))
+end
+
+@inline function array_literal(sz::NTuple{N, Int}, args::T...) where {N, T}
+    return __array_literal(sz, T, args)
+end
+
+array_literal(sz::NTuple{N, Int}) where {N} = __array_literal(sz, Any, ())
+
+function __array_literal(sz::NTuple{N, Int}, ::Type{T}, args::Tuple) where {N, T}
+    prod(sz) == length(args) || throw(DimensionMismatch(LazyString("new dimensions ", sz, " must be consistent with array size ", length(args))))
+    vals = Array{T}(undef, sz...)
+    @inbounds for i in 1:length(args)
+        vals[i] = args[i]
+    end
+    return vals
+end
 
 """
     BSImpl.Const{T}(val) where {T}
@@ -340,6 +366,11 @@ The `unsafe` flag skips hash consing for performance in internal operations.
     end
 end
 
+@inline function _normalize_complex_type(@nospecialize(T))
+    T isa DataType && return T
+    return (T isa UnionAll && T <: Complex) ? Complex{Base.real(T)} : T
+end
+
 """
     BSImpl.Sym{T}(name::Symbol; metadata = nothing, type, shape = default_shape(type)) where {T}
 
@@ -366,6 +397,7 @@ The `unsafe` keyword argument (default: `false`) can be used to skip hash consin
 performance in internal operations.
 """
 @inline function BSImpl.Sym{T}(name::Symbol; metadata = nothing, type, shape = default_shape(type), unsafe = false) where {T}
+    type = _normalize_complex_type(type)
     metadata = parse_metadata(metadata)
     shape = parse_shape(shape)
     props = ordered_override_properties(BSImpl.Sym)
@@ -403,6 +435,7 @@ The `unsafe` keyword argument (default: `false`) can be used to skip hash consin
 performance in internal operations.
 """
 @inline function BSImpl.Term{T}(@nospecialize(f), args; metadata = nothing, type, shape = default_shape(type), unsafe = false) where {T}
+    type = _normalize_complex_type(type)
     metadata = parse_metadata(metadata)
     shape = parse_shape(shape)
     args = parse_args(T, args)
@@ -443,6 +476,7 @@ performance in internal operations.
 """
 @inline function BSImpl.AddMul{T}(coeff, dict, variant::AddMulVariant.T; metadata = nothing, type, shape = default_shape(type), unsafe = false) where {T}
     @nospecialize coeff
+    type = _normalize_complex_type(type)
     metadata = parse_metadata(metadata)
     shape = parse_shape(shape)
     dict = parse_dict(T, dict)
@@ -482,6 +516,7 @@ The `unsafe` keyword argument (default: `false`) can be used to skip hash consin
 performance in internal operations.
 """
 @inline function BSImpl.Div{T}(num, den, simplified::Bool; metadata = nothing, type, shape = default_shape(type), unsafe = false) where {T}
+    type = _normalize_complex_type(type)
     metadata = parse_metadata(metadata)
     shape = parse_shape(shape)
     num = Const{T}(num)

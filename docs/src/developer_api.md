@@ -11,6 +11,7 @@ rewriters, and substitution APIs documented on the main [API page](@ref "API Ref
 SymbolicUtils.:<ₑ
 SymbolicUtils.@cache
 SymbolicUtils.ACDict
+SymbolicUtils.VecDict
 SymbolicUtils.AddMulVariant
 SymbolicUtils.ArgsT
 SymbolicUtils.BSImpl
@@ -44,6 +45,7 @@ SymbolicUtils.operation_hasname
 SymbolicUtils.operator_to_term
 SymbolicUtils.promote_symtype
 SymbolicUtils.query
+SymbolicUtils.scalarization_function
 SymbolicUtils.scalarize
 SymbolicUtils.search_variables
 SymbolicUtils.search_variables!
@@ -87,9 +89,17 @@ SymbolicUtils.SymBroadcast
 ```@docs; canonical=false
 SymbolicUtils.Code
 SymbolicUtils.Code.LazyState
+SymbolicUtils.Code.CodegenState
 SymbolicUtils.Code.cse_inside_expr
 SymbolicUtils.Code.fast_toexpr
 SymbolicUtils.Code.function_to_expr
+SymbolicUtils.Code.codegen_function!
+SymbolicUtils.Code.codegen!
+SymbolicUtils.Code.SCALAR_WRITE_TABLES_KEY
+SymbolicUtils.Code.declare!
+SymbolicUtils.Code.enter_scope
+SymbolicUtils.Code.exit_scope!
+SymbolicUtils.Code.rollback!
 SymbolicUtils.Code.get_rewrites
 SymbolicUtils.Code.supports_with_allocator
 SymbolicUtils.Code.with_allocator

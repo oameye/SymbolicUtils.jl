@@ -38,6 +38,7 @@ SymbolicUtils.unwrap
 ```@docs
 SymbolicUtils.Mapper
 SymbolicUtils.Mapreducer
+SymbolicUtils.array_literal
 ```
 
 ### Intermediate Representation
@@ -97,6 +98,7 @@ SymbolicUtils.Rewriters.PassThrough
 
 ```@docs
 SymbolicUtils.simplify
+SymbolicUtils.trig_reduce
 SymbolicUtils.expand
 SymbolicUtils.substitute
 ```

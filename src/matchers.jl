@@ -6,6 +6,41 @@
 # 3. Callback: takes arguments Dictionary × Number of elements matched
 #
 
+# Normalize a bound value for AC backtracking deduplication.
+# Segment captures are sequences; keep their order (they may sit under a
+# non-commutative call where order matters). Single-slot values are left as-is.
+function canonicalize_ac_bind(v)
+    if v isa AbstractVector || v isa Tuple
+        isempty(v) && return ()
+        return Tuple(v)
+    else
+        return v
+    end
+end
+
+# Fingerprint of a bindings dict so identical AC local matches share one
+# continuation attempt (same slot/segment values, including segment order).
+function ac_bindings_key(binds::ImmutableDict{Symbol, Any})
+    ks = Symbol[]
+    vs = Any[]
+    for (k, v) in binds
+        k === :____ && continue
+        push!(ks, k)
+        push!(vs, canonicalize_ac_bind(v))
+    end
+    p = sortperm(ks)
+    return (ntuple(i -> ks[p[i]], length(ks)), ntuple(i -> vs[p[i]], length(vs)))
+end
+
+@inline function _comm_bt_tick!()
+    COMM_BT_USED[][] += 1
+    return nothing
+end
+
+@inline function _comm_bt_over_budget()
+    return COMM_BT_USED[][] > COMM_BACKTRACK_BUDGET[]
+end
+
 function matcher(val::Any, acSets)
     val = unwrap_const(val)
     # if val is a call (like an operation) creates a term matcher or term matcher with defslot
@@ -19,24 +54,24 @@ function matcher(val::Any, acSets)
         return term_matcher_constructor(val, acSets)
     end
 
-    function literal_matcher(next, data, bindings)
+    return function literal_matcher(next, data, bindings)
         # car data is the first element of data
-        islist(data) && isequal(unwrap_const(car(data)), val) ? next(bindings, 1) : nothing
+        return islist(data) && isequal(unwrap_const(car(data)), val) ? next(bindings, 1) : nothing
     end
 end
 
 # acSets is not used but needs to be there in case matcher(::Slot) is directly called from the macro
 function matcher(slot::Slot, acSets)
-    function slot_matcher(next, data, bindings)
+    return function slot_matcher(next, data, bindings)
         !islist(data) && return nothing
         cd = unwrap_const(car(data))
         val = get(bindings, slot.name, nothing)
         # if slot name already is in bindings, check if it matches
-        if val !== nothing
+        return if val !== nothing
             if isequal(val, cd)::Bool
                 return next(bindings, 1)
             end
-        # elseif the first element of data matches the slot predicate, add it to bindings and call next
+            # elseif the first element of data matches the slot predicate, add it to bindings and call next
         elseif slot.predicate(cd)::Bool
             binds = assoc(bindings, slot.name, cd)
             next(binds, 1)
@@ -48,7 +83,7 @@ end
 # to match it, so no default value used. So the same function as slot_matcher
 # can be used
 function matcher(defslot::DefSlot, acSets)
-    matcher(Slot(defslot.name, defslot.predicate), nothing) # slot matcher doesnt use acsets
+    return matcher(Slot(defslot.name, defslot.predicate), nothing) # slot matcher doesnt use acsets
 end
 
 # returns n == offset, 0 if failed
@@ -80,7 +115,7 @@ function trymatchexpr(data, value, n)
 end
 
 function matcher(segment::Segment, acSets)
-    function segment_matcher(success, data, bindings)
+    return function segment_matcher(success, data, bindings)
         val = get(bindings, segment.name, nothing)
 
         if val !== nothing
@@ -91,7 +126,7 @@ function matcher(segment::Segment, acSets)
         else
             res = nothing
 
-            for i=length(data):-1:0
+            for i in length(data):-1:0
                 subexpr = take_n(data, i)
 
                 !segment.predicate(unwrap_const(subexpr)) && continue
@@ -109,12 +144,12 @@ function term_matcher_constructor(term, acSets)
 
     function loop(term, bindings′, matchers′) # Get it to compile faster
         if !islist(matchers′)
-            if  !islist(term)
+            if !islist(term)
                 return bindings′
             end
             return nothing
         end
-        car(matchers′)(term, bindings′) do b, n
+        return car(matchers′)(term, bindings′) do b, n
             loop(drop_n(term, n), b, cdr(matchers′))
         end
         # explanation of above 3 lines:
@@ -152,17 +187,20 @@ function term_matcher_constructor(term, acSets)
                 denominator = arguments(data)[2]
                 T = vartype(denominator)
                 frankestein = Term{T}(^, [denominator, -1])
-            elseif operation(data)===exp
+            elseif operation(data) === exp
                 # if data is a exp call, it might match with base e
                 T = vartype(arguments(data)[1])
-                frankestein = Term{T}(^,[ℯ, arguments(data)[1]])
-            elseif operation(data)===sqrt
+                frankestein = Term{T}(^, [ℯ, arguments(data)[1]])
+            elseif operation(data) === sqrt
                 # if data is a sqrt call, it might match with exponent 1//2
-                T = vartype(arguments(data)[1])
-                frankestein = Term{T}(^,[arguments(data)[1], 1//2])
+                radicand = arguments(data)[1]
+                if !isconst(radicand) || unwrap_const(radicand) isa AbstractFloat
+                    T = vartype(radicand)
+                    frankestein = Term{T}(^, [radicand, 1 // 2])
+                end
             end
 
-            if frankestein !==nothing
+            if frankestein !== nothing
                 result = loop(frankestein, bindings, matchers)
                 result !== nothing && return success(result, 1)
             end
@@ -170,9 +208,9 @@ function term_matcher_constructor(term, acSets)
             return nothing
         end
         return pow_term_matcher
-    # if we want to do commutative checks, i.e. call matcher with different order of the arguments
-    elseif acSets!==nothing && (operation(term) === (+) || operation(term) === (*))
-        has_segment = any([isa(unwrap_const(a),Segment) for a in arguments(term)])
+        # if we want to do commutative checks, i.e. call matcher with different order of the arguments
+    elseif acSets !== nothing && (operation(term) === (+) || operation(term) === (*))
+        has_segment = any([isa(unwrap_const(a), Segment) for a in arguments(term)])
         op = operation(term)
         function commutative_term_matcher(success, data, bindings)
             !islist(data) && return nothing # if data is not a list, return nothing
@@ -182,18 +220,46 @@ function term_matcher_constructor(term, acSets)
             op !== f && return nothing # if the operation of data is not the correct one, don't even try
             data_args = arguments(data)
             # if the number of arguments is different, and the rule doesnt have a segment, return nothing
-            !has_segment && length(matchers)-1 !== length(data_args) && return nothing
+            !has_segment && length(matchers) - 1 !== length(data_args) && return nothing
 
             T = vartype(data)
             ST = symtype(data)
-            if ST <: Number && length(data_args)<COMM_CHECKS_LIMIT[]
-                for inds in acSets(eachindex(data_args), length(data_args))
-                    candidate = Term{T}(f, @views data_args[inds]; type = ST)
-
-                    result = loop(candidate, bindings, matchers)
-                    result !== nothing && return success(result,1)
+            if ST <: Number && length(data_args) < COMM_CHECKS_LIMIT[]
+                if has_segment || length(data_args) > COMM_BACKTRACK_LIMIT[]
+                    # First local match wins. Meter every candidate loop toward
+                    # COMM_BACKTRACK_BUDGET (never stop here — only count).
+                    for inds in acSets(eachindex(data_args), length(data_args))
+                        candidate = Term{T}(f, @views data_args[inds]; type = ST)
+                        _comm_bt_tick!()
+                        result = loop(candidate, bindings, matchers)
+                        result !== nothing && return success(result, 1)
+                    end
+                else
+                    # Fixed-arity depth-2 backtracking (arity ≤ COMM_BACKTRACK_LIMIT).
+                    # Meter every candidate loop; once over COMM_BACKTRACK_BUDGET,
+                    # fall back to first-match for this node.
+                    tried = nothing
+                    for inds in acSets(eachindex(data_args), length(data_args))
+                        candidate = Term{T}(f, @views data_args[inds]; type = ST)
+                        _comm_bt_tick!()
+                        result = loop(candidate, bindings, matchers)
+                        if result !== nothing
+                            key = ac_bindings_key(result)
+                            if tried === nothing
+                                tried = Set{Any}()
+                            elseif key in tried
+                                continue
+                            end
+                            push!(tried, key)
+                            if _comm_bt_over_budget()
+                                return success(result, 1)
+                            end
+                            r = success(result, 1)
+                            r !== nothing && return r
+                        end
+                    end
                 end
-            # if data does not subtype to number, it might not be commutative
+                # if data does not subtype to number, it might not be commutative
             else
                 # call the normal matcher
                 result = loop(data, bindings, matchers)
@@ -202,8 +268,8 @@ function term_matcher_constructor(term, acSets)
             return nothing
         end
         return commutative_term_matcher
-    # if the operation is sqrt, we have to match also ^(1//2)
-    elseif operation(term)==sqrt
+        # if the operation is sqrt, we have to match also ^(1//2)
+    elseif operation(term) == sqrt
         function sqrt_matcher(success, data, bindings)
             !islist(data) && return nothing # if data is not a list, return nothing
             data = car(data)
@@ -213,17 +279,17 @@ function term_matcher_constructor(term, acSets)
             result = loop(data, bindings, matchers)
             result !== nothing && return success(result, 1)
 
-            if (operation(data) === ^) && (unwrap_const(arguments(data)[2]) === 1//2)
+            if (operation(data) === ^) && (unwrap_const(arguments(data)[2]) === 1 // 2)
                 T = vartype(arguments(data)[1])
-                frankestein = Term{T}(sqrt,[arguments(data)[1]])
+                frankestein = Term{T}(sqrt, [arguments(data)[1]])
                 result = loop(frankestein, bindings, matchers)
                 result !== nothing && return success(result, 1)
             end
             return nothing
         end
         return sqrt_matcher
-    # if the operation is exp, we have to match also ℯ^
-    elseif operation(term)==exp
+        # if the operation is exp, we have to match also ℯ^
+    elseif operation(term) == exp
         function exp_matcher(success, data, bindings)
             !islist(data) && return nothing # if data is not a list, return nothing
             data = car(data)
@@ -235,7 +301,7 @@ function term_matcher_constructor(term, acSets)
 
             if (operation(data) === ^) && (unwrap_const(arguments(data)[1]) === ℯ)
                 T = vartype(arguments(data)[2])
-                frankestein = Term{T}(exp,[arguments(data)[2]])
+                frankestein = Term{T}(exp, [arguments(data)[2]])
                 result = loop(frankestein, bindings, matchers)
                 result !== nothing && return success(result, 1)
             end
@@ -280,11 +346,11 @@ function defslot_term_matcher_constructor(term, acSets)
 
     normal_matcher = term_matcher_constructor(term, acSets)
 
-    function defslot_term_matcher(success, data, bindings)
+    return function defslot_term_matcher(success, data, bindings)
         !islist(data) && return nothing # if data is not a list, return nothing
         # call the normal matcher, with success function that returns the bindings (foo1)
         #                       <-foo1->
-        result = normal_matcher((b,n)->b, data, bindings)
+        result = normal_matcher((b, n) -> b, data, bindings)
         result !== nothing && return success(result, 1)
         # if no match, try to match with a defslot.
         # checks whether it matches the normal part if yes executes foo2
@@ -293,8 +359,8 @@ function defslot_term_matcher_constructor(term, acSets)
         #       successfully returns the bindings (foo3), otherwise return nothing
         #                           <-------------------foo2----------------------------------->
         #                                                  <-foo3->
-        result = other_part_matcher((b,n)->defslot_matcher((b,n)->b, (defslot.defaultValue,), b), data, bindings)
+        result = other_part_matcher((b, n) -> defslot_matcher((b, n) -> b, (defslot.defaultValue,), b), data, bindings)
         result !== nothing && return success(result, 1)
-        nothing
+        return nothing
     end
 end

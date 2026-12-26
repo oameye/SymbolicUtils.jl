@@ -34,7 +34,7 @@ function sanity_check(ir, expr)
     # Check reachability
     sort!(reference)
     unique!(reference)
-    @test issetequal(get_reachability(ir, idx), reference)
+    return @test issetequal(get_reachability(ir, idx), reference)
 end
 
 @testset "Construction and invariants" begin
@@ -91,6 +91,17 @@ end
     @test isequal(ir2.definition, ir_reference.definition)
 end
 
+@testset "`subset_ir` doesn't duplicate a root reachable from an earlier root" begin
+    expr = x + sin(x) * y
+    ir = IRStructure{SymReal}()
+    populate_ir!(ir, expr)
+    for roots in ([expr, x], [x, expr])
+        ir2 = subset_ir(ir, roots)
+        @test length(ir2) == length(ir)
+        sanity_check(ir2, expr)
+    end
+end
+
 @testset "`search_variables!`" begin
     expr = x + 2y + 3sin(z + fn(w[1] + sum(w) * tanh(w'w)))
     ir = IRStructure{SymReal}()
@@ -103,6 +114,21 @@ end
     @test issetequal(buffer, buffer)
 end
 
+@testset "`search_variables!` reusing a buffer across overlapping roots" begin
+    s = x + y * sin(w[1] + z)
+    roots = [s * w[2], fn(s) + sum(w), cos(w[1] + z) * s]
+    ir = IRStructure{SymReal}()
+    for kw in ((;), (; recurse = ex -> iscall(ex) && operation(ex) !== sin))
+        buffer = SU.IRStructureSearchBuffer(ir, Set{BasicSymbolic{SymReal}}())
+        reference = Set{BasicSymbolic{SymReal}}()
+        for root in roots
+            SU.search_variables!(buffer, root; kw...)
+            SU.search_variables!(reference, root; kw...)
+            @test issetequal(buffer, reference)
+        end
+    end
+end
+
 @testset "`query`" begin
     expr = x + 2y + 3sin(z + fn(w[1] + sum(w) * tanh(w'w)))
     ir = IRStructure{SymReal}()
@@ -111,6 +137,31 @@ end
     @test SU.query(isequal(y), ir, expr)
     @test !SU.query(isequal(w[2]), ir, expr)
     @test !SU.query(isequal(z), ir, expr; recurse = ex -> iscall(ex) && operation(ex) !== sin)
+end
+
+@testset "`query_multiple`" begin
+    expr = x + 2y + 3sin(z + fn(w[1] + sum(w) * tanh(w'w)))
+    ir = IRStructure{SymReal}()
+    populate_ir!(ir, expr)
+    idxs = collect(eachindex(ir))
+
+    # Equivalent to calling `query` on each index and combining with `|`
+    for pred in (isequal(y), isequal(w[2]), isequal(expr), iscall)
+        for container in (idxs, Tuple(idxs), Set(idxs))
+            @test SU.query_multiple(pred, ir, container) ==
+                any(i -> SU.query(pred, ir, ir[i]), idxs)
+        end
+        for i in idxs
+            @test SU.query_multiple(pred, ir, (i,)) == SU.query(pred, ir, ir[i])
+        end
+    end
+
+    # `recurse` is respected
+    @test !SU.query_multiple(isequal(z), ir, [ir[expr]]; recurse = ex -> iscall(ex) && operation(ex) !== sin)
+    @test SU.query_multiple(isequal(z), ir, [ir[expr]])
+
+    # Empty input returns `false`
+    @test !SU.query_multiple(Returns(true), ir, Int[])
 end
 
 @testset "show" begin
@@ -249,6 +300,10 @@ end
 end
 
 @testset "`replace_node!`" begin
+    if isdefined(Base, :ispublic)
+        @test Base.ispublic(SymbolicUtils, :replace_node!)
+    end
+
     @testset "Leaf replacement" begin
         # Replacing a leaf: edges unchanged (early return after symbol update)
         ir = IRStructure{SymReal}()
@@ -271,7 +326,7 @@ end
     @testset "Callable → callable, non-symbolic op" begin
         ir = IRStructure{SymReal}()
         populate_ir!(ir, x + y)
-        idx    = ir[x + y]
+        idx = ir[x + y]
         n_before = length(ir)
 
         replace_node!(ir, x + y, x * y)
@@ -284,9 +339,11 @@ end
         # Nothing depends on `idx`, so the IR is still canonical
         @test isempty(ir.non_canonical_idxs)
         # outneighbors now match x*y's arguments in argument order
-        nbors    = collect(Graphs.outneighbors(ir.dependency_graph, idx))
-        expected = [ir.definition[arg] for arg in arguments(x * y)
-                    if arg isa BasicSymbolic{SymReal}]
+        nbors = collect(Graphs.outneighbors(ir.dependency_graph, idx))
+        expected = [
+            ir.definition[arg] for arg in arguments(x * y)
+                if arg isa BasicSymbolic{SymReal}
+        ]
         @test nbors == expected
     end
 
@@ -336,7 +393,7 @@ end
     @testset "Old outgoing edges are removed" begin
         ir = IRStructure{SymReal}()
         populate_ir!(ir, x + y)
-        idx   = ir[x + y]
+        idx = ir[x + y]
         x_idx = ir[x]
         y_idx = ir[y]
         # Before: idx → x_idx and idx → y_idx
@@ -423,7 +480,7 @@ end
         @syms t foo(..)
         foo = foo(t) # `foo` is now a dependent variable
         irsub = IRSubstituter{false}(ir, Dict(foo => 2t + 1))
-        @test isequal(irsub(foo), 2t+1)
+        @test isequal(irsub(foo), 2t + 1)
     end
 
     @testset "On symbolic functions" begin
@@ -460,7 +517,7 @@ function make_reversed_ir(T, root_expr::BasicSymbolic)
             end
         end
     end
-    IRStructure{T}(dep_graph, reversed_symbols, reversed_def, Dict{BasicSymbolic{T}, Vector{Int32}}(), BitVector(), Int32[], BitSet())
+    return IRStructure{T}(dep_graph, reversed_symbols, reversed_def, Dict{BasicSymbolic{T}, Vector{Int32}}(), BitVector(), Int32[], BitSet())
 end
 
 @testset "Out-of-order IRStructure" begin
@@ -535,6 +592,16 @@ end
     @test ir[zidx] !== y # different metadata
     @test ir[ir[zidx]] == zidx
     @test ir[ir[yidx]] == yidx
+    x2idx = populate_ir!(ir, x)
+    replace_node!(ir, x, y)
+    @test ir[ir[x2idx]] == x2idx
+    @test ir[ir[xidx]] == xidx
+    ir = IRStructure{SymReal}()
+    populate_ir!(ir, [x, y, z])
+    replace_node!(ir, x, y)
+    sub = subset_ir(ir, [z, ir[1], y])
+    replace_node!(sub, z, y)
+    @test [sub[sub[i]] for i in 1:3] == 1:3
 
     @testset "`isconst(new)`" begin
         @syms x y z
@@ -546,6 +613,12 @@ end
         replace_node!(ir, x, r)
         replace_node!(ir, y, r)
         @test operation(ir[yidx]) === identity
+        x2idx = populate_ir!(ir, x)
+        replace_node!(ir, x, r)
+        x3idx = populate_ir!(ir, x)
+        replace_node!(ir, x, r)
+        idxs = [xidx, yidx, x2idx, x3idx]
+        @test [ir[ir[i]] for i in idxs] == idxs
     end
 end
 
@@ -569,20 +642,20 @@ end
     # (raw `Term` ctor so it is not eagerly folded into a Div).
     M = SU.Term{SymReal}(*, Any[SU.Const{SymReal}(-1), a / b]; type = Real)
 
-    ir  = IRStructure{SymReal}()
+    ir = IRStructure{SymReal}()
     idx = populate_ir!(ir, M)
 
     # Break canonical form (`a` is a descendant of M via a/b), then canonicalize.
     replace_node!(ir, a, a2)
     SU.get_canonical_expr!(ir, idx)
 
-    node  = ir[idx]
-    args  = collect(arguments(node))
+    node = ir[idx]
+    args = collect(arguments(node))
     edges = [ir[j] for j in Graphs.outneighbors(ir.dependency_graph, idx)]
     @test isequal(args, edges)
-    expr1 = SU.Code.fast_toexpr(ir[idx], ir, Dict{Any,Any}())
+    expr1 = SU.Code.fast_toexpr(ir[idx], ir, Dict{Any, Any}())
     Base.remove_linenums!(expr1)
-    expr2 = SU.Code.fast_toexpr((-1)*(a2/b), Dict{Any,Any}())
+    expr2 = SU.Code.fast_toexpr((-1) * (a2 / b), Dict{Any, Any}())
     Base.remove_linenums!(expr2)
     @test isequal(repr(expr1), repr(expr2))
 end
@@ -606,8 +679,8 @@ end
         ir = IRStructure{SymReal}()
         populate_ir!(ir, sin(x))
         sin_idx = ir[sin(x)]
-        x_idx   = ir[x]
-        y_idx   = populate_ir!(ir, y)
+        x_idx = ir[x]
+        y_idx = populate_ir!(ir, y)
         g = ir.dependency_graph
 
         @test collect(Graphs.outneighbors(g, sin_idx)) == [x_idx]
@@ -624,9 +697,9 @@ end
         ir = IRStructure{SymReal}()
         populate_ir!(ir, x + y)
         plus_idx = ir[x + y]
-        x_idx    = ir[x]
-        y_idx    = ir[y]
-        z_idx    = populate_ir!(ir, z)
+        x_idx = ir[x]
+        y_idx = ir[y]
+        z_idx = populate_ir!(ir, z)
         g = ir.dependency_graph
 
         replace_edge!(ir, plus_idx, x_idx, z_idx)
@@ -647,8 +720,8 @@ end
         ir = IRStructure{SymReal}()
         populate_ir!(ir, dup_expr)
         dup_idx = ir[dup_expr]
-        x_idx   = ir[arr_x]
-        z_idx   = populate_ir!(ir, arr_z)
+        x_idx = ir[arr_x]
+        z_idx = populate_ir!(ir, arr_z)
         g = ir.dependency_graph
 
         # Confirm two edges to arr_x exist before replacement
@@ -669,8 +742,8 @@ end
         ir = IRStructure{SymReal}()
         populate_ir!(ir, sin(x))
         sin_idx = ir[sin(x)]
-        x_idx   = ir[x]
-        y_idx   = populate_ir!(ir, y)
+        x_idx = ir[x]
+        y_idx = populate_ir!(ir, y)
 
         replace_edge!(ir, sin_idx, x_idx, y_idx)
 
@@ -685,7 +758,7 @@ end
         ir = IRStructure{SymReal}()
         populate_ir!(ir, x + y)
         plus_idx = ir[x + y]
-        x_idx    = ir[x]
+        x_idx = ir[x]
         g = ir.dependency_graph
         nbors_before = collect(Graphs.outneighbors(g, plus_idx))
 
@@ -700,8 +773,8 @@ end
         ir = IRStructure{SymReal}()
         populate_ir!(ir, sin(x))
         sin_idx = ir[sin(x)]
-        x_idx   = ir[x]
-        y_idx   = populate_ir!(ir, y)   # y is in the IR but not a neighbor of sin
+        x_idx = ir[x]
+        y_idx = populate_ir!(ir, y)   # y is in the IR but not a neighbor of sin
         g = ir.dependency_graph
         nbors_before = collect(Graphs.outneighbors(g, sin_idx))
 
@@ -717,4 +790,30 @@ end
     ir = IRStructure{SymReal}()
     subber = IRSubstituter{true}(ir, Dict{typeof(expr), typeof(expr)}())
     @test unwrap_const(subber(expr))::Float64 ≈ (2.0 + sin(1.0))
+
+    # The call to fold is the expression itself (ModelingToolkit.jl#5445)
+    for (expr, val) in (
+            (SU.Term{SymReal}(sin, [1.0]; type = Real, shape = UnitRange{Int}[]), sin(1.0)),
+            (SU.Term{SymReal}(length, [SU.Const{SymReal}("abc.json")]; type = Real, shape = UnitRange{Int}[]), 8),
+        )
+        subber = IRSubstituter{true}(IRStructure{SymReal}(), Dict{typeof(expr), typeof(expr)}())
+        @test isequal(unwrap_const(subber(expr)), val)
+    end
+end
+
+@testset "`get_canonical_expr!` when a rebuilt node folds to a constant" begin
+    T = SymReal
+    @syms a::Real b::Real c[1:4]::Real v[1:4]::Real
+    lit = SU.Term{T}(SU.array_literal, SU.ArgsT{T}((SU.Const{T}((2,)), a, b)); type = Vector{Real}, shape = SU.ShapeVecT((1:2,)))
+    read_lit = SU.Term{T}(getindex, SU.ArgsT{T}((lit, SU.Const{T}(1))); type = Real)
+    read_ao = SU.Term{T}(getindex, SU.ArgsT{T}((SU.@arrayop((i,), c[i] * v[i]), SU.Const{T}(2))); type = Real)
+    for (read, old, new, expected) in ((read_lit, a, SU.Const{T}(3.0), 3.0 + b), (read_ao, c, SU.Const{T}([1.0, 0.0, 1.0, 1.0]), b))
+        top = read + b
+        ir = IRStructure{T}()
+        populate_ir!(ir, top)
+        read_idx = ir[read]
+        replace_node!(ir, old, new)
+        @test isequal(SU.get_canonical_expr!(ir, ir[top]), expected)
+        @test isempty(Graphs.outneighbors(ir.dependency_graph, read_idx))
+    end
 end

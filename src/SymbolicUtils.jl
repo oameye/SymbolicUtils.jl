@@ -4,7 +4,7 @@ $(DocStringExtensions.README)
 module SymbolicUtils
 
 if isdefined(Base, :Experimental) && isdefined(Base.Experimental, Symbol("@max_methods"))
-    @eval Base.Experimental.@compiler_options max_methods=1
+    @eval Base.Experimental.@compiler_options max_methods = 1
 end
 
 import DocStringExtensions
@@ -21,11 +21,11 @@ import Setfield
 using Setfield: @set, @set!
 import SymbolicIndexingInterface
 using SymbolicIndexingInterface: ArraySymbolic, NotSymbolic, ScalarSymbolic, getname, hasname,
-                                 symbolic_type
+    symbolic_type
 import Base: +, -, *, /, //, \, ^, ImmutableDict
 import ConstructionBase
-import TermInterface: children, iscall, operation, arguments, metadata, maketerm, sorted_arguments
-import DataStructures: OrderedDict, OrderedSet
+import TermInterface: children, iscall, isexpr, head, operation, arguments, metadata, maketerm, sorted_arguments, sorted_children
+import DataStructures: OrderedDict, OrderedSet, Accumulator, counter
 import OrderedCollections
 # For ReverseDiffExt
 import ArrayInterface
@@ -94,7 +94,7 @@ end
 # copied from https://github.com/JuliaLang/julia/blob/80f7db8e51b2ba1dd21e913611c23a6d5b75ecab/base/lock.jl#L371-L381
 # and adapted for readlock/readunlock
 macro readlock(l, expr)
-    quote
+    return quote
         temp = $(esc(l))
         $readlock(temp)
         try
@@ -138,6 +138,7 @@ export istree, operation, arguments, sorted_arguments, iscall, unwrap_const
 # Sym, Term,
 # Add, Mul and Pow
 PrecompileTools.@recompile_invalidations begin
+    include("vecdict.jl")
     include("types.jl")
     include("terminterface.jl")
     include("hashconsing.jl")
@@ -161,9 +162,10 @@ include("arraymaker.jl")
 # Methods on symbolic objects
 export ifelse_eager, ifelse_branching
 PrecompileTools.@recompile_invalidations begin
-import SpecialFunctions, NaNMath
-include("methods.jl")
-include("printing.jl")
+    import SpecialFunctions, NaNMath
+    include("methods.jl")
+
+    include("printing.jl")
 end
 # LinkedList, simplification utilities
 include("utils.jl")
@@ -185,6 +187,7 @@ include("rewriters.jl")
 # Convert to an efficient multi-variate polynomial representation
 import DynamicPolynomials
 export expand
+include("packed_poly.jl")
 include("polyform.jl")
 
 # Term ordering
@@ -194,7 +197,7 @@ include("ordering.jl")
 include("simplify_rules.jl")
 
 # API = simplify + substitute
-export simplify
+export simplify, trig_reduce
 include("simplify.jl")
 
 export substitute
@@ -203,7 +206,7 @@ include("substitute.jl")
 include("ordereddigraph.jl")
 include("graph_traversal.jl")
 
-export IRStructure, populate_ir!, print_ir, get_reachability
+export IRStructure, populate_ir!, print_ir, get_reachability, get_reachability!
 include("irstructure.jl")
 
 include("code.jl")
@@ -215,7 +218,7 @@ end
 @public add_worker, mul_worker
 @public BasicSymbolic, unwrap, isadd, ismul
 @public symtype, issym, isterm, isdiv, Sym
-@public Term, Add, Mul, node_count
+@public Term, Add, Mul, ArrayMaker, node_count
 @public isconst
 @public operation_hasname, operation_getname
 @public operation_is_atomic
@@ -223,8 +226,8 @@ end
 @public Unknown, ShapeVecT, ShapeT, shape, promote_shape
 @public fntype_ret_type
 @public FnType
-@public Mapper, Mapreducer
-@public infer_vartype, search_variables!
+@public Mapper, Mapreducer, array_literal
+@public infer_vartype, search_variables!, replace_node!
 
 # These names form the developer interface consumed by Symbolics.jl and related
 # JuliaSymbolics packages. They are intentionally public without being exported:
@@ -237,7 +240,8 @@ end
 @public default_is_atomic, default_substitute_filter, denominators, evaluate, from_poly
 @public get_substitution_dict, hashcons, is_array_shape, is_called_function_symbolic
 @public is_function_symbolic, isarrayop, isbinop, numerators, one_of_vartype
-@public operator_to_term, parse_variable, promote_symtype, query, scalarize
+@public operator_to_term, parse_variable, promote_symtype, query, QueryCacheT, scalarize
+@public scalarization_function
 @public search_variables, show_call, stable_eachindex, sym_from_parse_result, to_poly!
 @public toggle_caching!, zero_of_vartype, zeropoly
 
@@ -258,9 +262,9 @@ PrecompileTools.@setup_workload begin
         x + y
         x * y
         x / y
-        x ^ y
-        x ^ 5
-        6 ^ x
+        x^y
+        x^5
+        6^x
         x - y
         -y
         2y
@@ -268,11 +272,10 @@ PrecompileTools.@setup_workload begin
         f(x)
         (5x / 5)
         z = 2
-        x ^ z
-        Const{SymReal}(x; unsafe=true)
-        show(devnull, x ^ 2 + y * x + y / 3x)
-        expand((x + y) ^ 2)
-        simplify(x ^ (1//2) + (sin(x) ^ 2 + cos(x) ^ 2) + 2(x + y) - x - y)
+        x^z
+        Const{SymReal}(x; unsafe = true)
+        show(devnull, x^2 + y * x + y / 3x)
+        expand((x + y)^2)
         ex = x + 2y + sin(x)
         rules1 = Dict(x => y)
         rules2 = Dict(x => 1)
@@ -286,7 +289,7 @@ PrecompileTools.@setup_workload begin
         # substitute(ex, rules2; fold = fold2)
         q[1]
         q'q
-        sorted_arguments(x ^ 2 + 2x + x / y + q[1] + f(x) ^ x)
+        sorted_arguments(x^2 + 2x + x / y + q[1] + f(x)^x)
     end
 end
 
